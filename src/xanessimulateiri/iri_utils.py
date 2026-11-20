@@ -12,5 +12,4 @@ def tarAndUpload(machine, tarfile_path, totar_dir, dest_dir):
 def downloadAndUntar(machine, dest_dir, tarfile_remotepath):
     fn = downloadFile(machine, dest_dir + '/', tarfile_remotepath)
     print(f"Unpacking tarball {fn}")
-    result = subprocess.run(["tar", "-xvzf", fn , "-C", dest_dir])
-    assert result.returncode == 0
+    subprocess.run(["tar", "-xvzf", fn , "-C", dest_dir], check=True)

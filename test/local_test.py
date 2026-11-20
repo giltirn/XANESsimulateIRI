@@ -1,6 +1,6 @@
 from xanessimulateiri.submit_workflow import submitWorkflow
 from xanessimulateiri.query_workflow import waitForWorkflowCompletion, ActionStatus
-from xanessimulateiri.postprocess_workflow import postProcessWorkflow
+import numpy as np
 from amscjobmanager.manager_config import readManagerConfigFile, setupManager
 from amscjobmanager.local_api import setStatusManagerDatabasePath
 from amscjobmanager.manager import JobManager
@@ -32,7 +32,8 @@ workflow_meta = submitWorkflow(username="ckelly", machine="local", account="", q
 status = waitForWorkflowCompletion(man, workflow_meta)
 man.stop()
 
-if status == ActionStatus.FAILED:
-    raise Exception("Could not continue to postprocessing, one of the jobs failed")
+if status != ActionStatus.COMPLETED:
+    raise Exception(f"XANES workflow did not complete: {status.name}")
 
-spectrum = postProcessWorkflow(workflow_meta)
+# Completion includes automatic postprocessing; load the persisted result.
+spectrum = np.load(workflow_meta["spectrum_path"])

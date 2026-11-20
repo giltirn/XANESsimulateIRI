@@ -1,22 +1,18 @@
 
-from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction, ExecuteJobComputeAction
-from amscjobmanager.api_general import executeBatchJobCompat, uploadSmallFile, remoteMkdir, isDirectory, downloadFile
+from amscjobmanager.compute_actions import ExecuteJobComputeAction
+from amscjobmanager.api_general import remoteMkdir
 from amscjobmanager.manager import JobManager
 from amscjobmanager.globals import addSandboxDirs
-import sys
-from dataclasses import dataclass
+from amscjobmanager.api_actions import APIAction
 from time import time_ns
-import os
-import json
-import glob
-import re
-import subprocess
 import pathlib
-import numpy as np
 
 from .VASP_setup import generateVASPinputs
 from .iri_utils import tarAndUpload
-from .job_scripts import neutralSimScriptBodyLocalTest, coreSimScriptBodyLocalTest, neutralSimLocalTestPrelaunch, coreSimLocalTestPrelaunch, neutralSimScriptGenerateOutputs, coreholeSimScriptGenerateOutput, getMachineSetup 
+from .postprocess_workflow import PostprocessSpectrum
+from .job_scripts import (neutralSimLocalTestPrelaunch, coreSimLocalTestPrelaunch,
+                         neutralSimScriptGenerateOutputs, coreholeSimScriptGenerateOutput,
+                         getMachineSetup)
 
 def submitWorkflow(username, machine, account, queue, job_time, 
                    nodes, ranks_per_node, gpus_per_rank,
@@ -26,10 +22,20 @@ def submitWorkflow(username, machine, account, queue, job_time,
                    man: JobManager,
                    **kwargs
                    )->dict:
+    """Submit parallel calculations and a dependent, durable postprocessing job.
+
+    Return metadata containing compute job_ids/job_descr, postprocess_job_id,
+    and spectrum_path (an absolute manager-host NumPy output filename).
+    Existing calculation arguments retain their meanings; kwargs may select
+    local test input. Keep manager configuration and result paths on restart.
+    """
     if "do_local_test" in kwargs:
         assert "local_test_input_dir" in kwargs
         assert machine == "local"
     
+    base_dir_local = str(pathlib.Path(base_dir_local).resolve())
+    if machine == "local":
+        base_dir_remote = str(pathlib.Path(base_dir_remote).resolve())
     tns = str(time_ns())
     overall_workflow_name = f"xanes_simulate_{username}_{tns}" #dictates the local and remote base job directories
 
@@ -42,6 +48,28 @@ def submitWorkflow(username, machine, account, queue, job_time,
     neutral_sim_local_dir, corehole_sim_local_dirs, material_root_dir = generateVASPinputs(structure_path=structure_path, name=structure_name, base_outdir=outdir_local, pseudopotentials_path=vasp_pseudopotentials_path, absorbing_atom=absorbing_atom)
 
     print("Neutral and corehole simulation output directories: ", neutral_sim_local_dir, corehole_sim_local_dirs)
+
+    # Snapshot postprocessing inputs before any calculations are submitted.
+    corehole_sim_remote_dirs = [
+        f"{base_dir_remote}/{overall_workflow_name}/corehole/{pathlib.Path(p).name}"
+        for p in corehole_sim_local_dirs
+    ]
+    workflow_meta = {
+        "overall_workflow_name": overall_workflow_name,
+        "machine": machine,
+        "neutral_sim_local_dir": neutral_sim_local_dir,
+        "neutral_sim_remote_dir": f"{base_dir_remote}/{overall_workflow_name}/neutral",
+        "corehole_sim_local_dirs": corehole_sim_local_dirs,
+        "corehole_sim_remote_dirs": corehole_sim_remote_dirs,
+        "material_root_dir": material_root_dir,
+        "job_ids": [],
+        "job_descr": ["SCF"] + [pathlib.Path(p).name for p in corehole_sim_local_dirs],
+        "absorbing_atom": absorbing_atom,
+        "spectrum_path": f"{outdir_local}/spectrum.npy",
+    }
+    postprocess = PostprocessSpectrum.fromWorkflowMetadata(workflow_meta)
+    workflow_meta.update(site_weights=postprocess.site_weights, delta_ref=postprocess.delta_ref,
+                         gamma=postprocess.gamma, grid_points=postprocess.grid_points)
 
     #Create a new unique directory to put the output into
     outdir_remote = f"{base_dir_remote}/{overall_workflow_name}"
@@ -65,12 +93,14 @@ tar -xvzf neutral_sim.tar.gz
         """
         executable = vasp_config["executable"]
 
-    job_ids = []
+    job_ids = workflow_meta["job_ids"]
+    producer_keys = [f"{overall_workflow_name}/SCF"]
     with man as m:        
         j = m.enqueueJob(
             ExecuteJobComputeAction(machine=machine, account=account, queue=queue, time=str(job_time), nodes=nodes,
                                     executable=executable, arguments=[], rundir=neutral_sim_remote_dir, ranks_per_node=ranks_per_node, gpus_per_rank=gpus_per_rank, 
-                                    pre_launch=prelaunch, post_launch=neutralSimScriptGenerateOutputs())
+                                    pre_launch=prelaunch, post_launch=neutralSimScriptGenerateOutputs(),
+                                    producer_key=producer_keys[0])
         )        
         job_ids.append(j)
 
@@ -78,12 +108,8 @@ tar -xvzf neutral_sim.tar.gz
     core_sim_base_dir_remote = outdir_remote + "/corehole"
     remoteMkdir(machine, core_sim_base_dir_remote)
 
-    corehole_sim_remote_dirs = []
-
-    for csdir in corehole_sim_local_dirs:
+    for csdir, remote_dir in zip(corehole_sim_local_dirs, corehole_sim_remote_dirs):
         name = pathlib.Path(csdir).name
-        remote_dir = core_sim_base_dir_remote + "/" + name
-        corehole_sim_remote_dirs.append(remote_dir)
         remoteMkdir(machine, remote_dir)
 
         tarAndUpload(machine, f"/tmp/corehole_sim_{name}.tar.gz", csdir, remote_dir)
@@ -99,23 +125,25 @@ tar -xvzf corehole_sim_{name}.tar.gz
             """
             executable = vasp_config["executable"]
 
-        with man as m:            
+        producer_keys.append(f"{overall_workflow_name}/corehole/{name}")
+        with man as m:
             j = m.enqueueJob(
                 ExecuteJobComputeAction(machine=machine, account=account, queue=queue, time=str(job_time), nodes=nodes,
                                         executable=executable, arguments=[], rundir=remote_dir, ranks_per_node=ranks_per_node, gpus_per_rank=gpus_per_rank, 
-                                        pre_launch=prelaunch, post_launch=coreholeSimScriptGenerateOutput())
+                                        pre_launch=prelaunch, post_launch=coreholeSimScriptGenerateOutput(),
+                                        producer_key=producer_keys[-1])
             )            
             job_ids.append(j)
 
-    return {
-        "overall_workflow_name" : overall_workflow_name,
-        "machine": machine,
-        "neutral_sim_local_dir" : neutral_sim_local_dir,
-        "neutral_sim_remote_dir" : neutral_sim_remote_dir,
-        "corehole_sim_local_dirs" : corehole_sim_local_dirs,
-        "corehole_sim_remote_dirs" : corehole_sim_remote_dirs,
-        "material_root_dir" : material_root_dir,
-        "job_ids" : job_ids,
-        "job_descr" : [ "SCF" ] + [ pathlib.Path(corehole_sim_local_dirs[i]).name for i in range(len(corehole_sim_local_dirs))],
-        "absorbing_atom" : absorbing_atom
-    }
+    # Every producer is registered before the all-branches consumer is queued.
+    depends_on = []
+    for key in producer_keys:
+        if depends_on:
+            depends_on.append("AND")
+        depends_on.append(key)
+    with man as m:
+        workflow_meta["postprocess_job_id"] = m.enqueueJob(
+            APIAction([postprocess], depends_on=depends_on,
+                      producer_key=f"{overall_workflow_name}/spectrum")
+        )
+    return workflow_meta
