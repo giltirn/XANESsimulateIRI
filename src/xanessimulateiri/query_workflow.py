@@ -11,13 +11,14 @@ def getWorkflowStatus(man: JobManager, workflow_meta: dict):
         descr =  workflow_meta["job_descr"][i]
         jid = workflow_meta["job_ids"][i]
         with man as m:
-            status = m.jobStatus(jid)           
+            status = m.jobStatus(jid)
+            _, head_action_api_status = m.headActionStatus(jid, return_api_status=True)
         if status == ActionStatus.COMPLETED:
             complete.add(jid)
         elif status == ActionStatus.FAILED:
             failed=True
 
-        statuses[descr] = status
+        statuses[descr] = {"job_status": status, "head_action_api_status": head_action_api_status}
 
     workflow_status = ActionStatus.PENDING
     if failed:

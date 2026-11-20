@@ -128,3 +128,47 @@ cp {local_results_dir}/OUTCAR .
 
 {coreholeSimScriptGenerateOutput()}
 """ 
+
+
+
+
+def neutralSimLocalTestPrelaunch(local_results_dir):
+    """
+    Pre-launch actions for the local test
+    """
+    return f"""
+cp {local_results_dir}/OSZICAR .
+"""
+
+def coreSimLocalTestPrelaunch(local_results_dir):
+    """
+    Pre-launch actions for the local test
+    """
+    return f"""
+cp {local_results_dir}/OSZICAR .
+cp {local_results_dir}/POTCAR .
+cp {local_results_dir}/OUTCAR .
+""" 
+
+machine_setup = {
+    "perlmutter": 
+        {
+            "prelaunch": """
+module load vasp/6.6.1-gpu
+
+# One can use up to 16 OpenMP threads-per-MPI-rank when using
+#  4 GPUs-per-node.
+export OMP_NUM_THREADS=16
+export OMP_PLACES=threads
+export OMP_PROC_BIND=spread
+""",
+            "executable": "vasp_std"
+        }
+}
+
+def getMachineSetup(machine):
+    try:
+        return machine_setup[machine]
+    except KeyError:
+        raise NotImplementedError(f"No configuration for machine {machine}")
+    

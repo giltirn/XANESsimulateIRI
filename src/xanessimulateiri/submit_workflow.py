@@ -1,5 +1,5 @@
 
-from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction
+from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction, ExecuteJobComputeAction
 from amscjobmanager.api_general import executeBatchJobCompat, uploadSmallFile, remoteMkdir, isDirectory, downloadFile
 from amscjobmanager.manager import JobManager
 from amscjobmanager.globals import addSandboxDirs
@@ -16,7 +16,7 @@ import numpy as np
 
 from .VASP_setup import generateVASPinputs
 from .iri_utils import tarAndUpload
-from .job_scripts import neutralSimScriptBodyLocalTest, coreSimScriptBodyLocalTest
+from .job_scripts import neutralSimScriptBodyLocalTest, coreSimScriptBodyLocalTest, neutralSimLocalTestPrelaunch, coreSimLocalTestPrelaunch, neutralSimScriptGenerateOutputs, coreholeSimScriptGenerateOutput, getMachineSetup 
 
 def submitWorkflow(username, machine, account, queue, job_time, 
                    nodes, ranks_per_node, gpus_per_rank,
@@ -28,6 +28,7 @@ def submitWorkflow(username, machine, account, queue, job_time,
                    )->dict:
     if "do_local_test" in kwargs:
         assert "local_test_input_dir" in kwargs
+        assert machine == "local"
     
     tns = str(time_ns())
     overall_workflow_name = f"xanes_simulate_{username}_{tns}" #dictates the local and remote base job directories
@@ -52,16 +53,25 @@ def submitWorkflow(username, machine, account, queue, job_time,
 
     neutral_sim_tar = f"/tmp/neutral_sim.tar.gz"
     tarAndUpload(machine, neutral_sim_tar, neutral_sim_local_dir, neutral_sim_remote_dir)
-    
+
+    if "do_local_test" in kwargs:
+        prelaunch = neutralSimLocalTestPrelaunch(kwargs["local_test_input_dir"] + "/SCF")
+        executable = 'date'
+    else:
+        vasp_config = getMachineSetup(machine)
+        prelaunch = f"""
+{vasp_config["prelaunch"]}
+tar -xvzf neutral_sim.tar.gz
+        """
+        executable = vasp_config["executable"]
+
     job_ids = []
-    with man as m:
-        if "do_local_test" in kwargs:
-            j = m.enqueueJob(
-        ExecuteBatchScriptComputeAction(machine=machine, account=account, queue=queue, time=job_time, nodes=nodes, ranks_per_node=ranks_per_node, gpus_per_rank=gpus_per_rank, rundir=neutral_sim_remote_dir, script_body = neutralSimScriptBodyLocalTest(kwargs["local_test_input_dir"] + "/SCF") )
-            )
-        else:
-            raise NotImplementedError()
-        
+    with man as m:        
+        j = m.enqueueJob(
+            ExecuteJobComputeAction(machine=machine, account=account, queue=queue, time=str(job_time), nodes=nodes,
+                                    executable=executable, arguments=[], rundir=neutral_sim_remote_dir, ranks_per_node=ranks_per_node, gpus_per_rank=gpus_per_rank, 
+                                    pre_launch=prelaunch, post_launch=neutralSimScriptGenerateOutputs())
+        )        
         job_ids.append(j)
 
     #For core-hole simulations there are potentially multiple DFT calculations
@@ -78,13 +88,23 @@ def submitWorkflow(username, machine, account, queue, job_time,
 
         tarAndUpload(machine, f"/tmp/corehole_sim_{name}.tar.gz", csdir, remote_dir)
 
-        with man as m:
-            if "do_local_test" in kwargs:
-                j = m.enqueueJob(
-            ExecuteBatchScriptComputeAction(machine="local", account="", queue="", time=job_time, nodes=nodes, ranks_per_node=ranks_per_node, gpus_per_rank=gpus_per_rank, rundir=remote_dir, script_body = coreSimScriptBodyLocalTest(kwargs["local_test_input_dir"] + "/" + name) )
-                )
-            else:
-                raise NotImplementedError()                
+        if "do_local_test" in kwargs:
+            prelaunch = coreSimLocalTestPrelaunch(kwargs["local_test_input_dir"] + '/' + name)
+            executable = 'date'
+        else:
+            vasp_config = getMachineSetup(machine)
+            prelaunch = f"""
+{vasp_config["prelaunch"]}
+tar -xvzf corehole_sim_{name}.tar.gz
+            """
+            executable = vasp_config["executable"]
+
+        with man as m:            
+            j = m.enqueueJob(
+                ExecuteJobComputeAction(machine=machine, account=account, queue=queue, time=str(job_time), nodes=nodes,
+                                        executable=executable, arguments=[], rundir=remote_dir, ranks_per_node=ranks_per_node, gpus_per_rank=gpus_per_rank, 
+                                        pre_launch=prelaunch, post_launch=coreholeSimScriptGenerateOutput())
+            )            
             job_ids.append(j)
 
     return {
