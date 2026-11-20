@@ -1,11 +1,11 @@
 from amscjobmanager.action_manager import ActionStatus
-from amscjobmanager.manager import JobManager
+from amscjobmanager.manager import WorkflowManager
 import time
 
-def getWorkflowStatus(man: JobManager, workflow_meta: dict):
+def getWorkflowStatus(man: WorkflowManager, workflow_meta: dict):
     """Return aggregate ActionStatus and per-job details, including postprocessing.
 
-    man is a JobManager; workflow_meta is submitWorkflow metadata. Older
+    man is a WorkflowManager; workflow_meta is submitWorkflow metadata. Older
     metadata without postprocess_job_id continues to describe compute jobs only.
     Failed producers take precedence over canceled or pending consumers.
     """
@@ -23,7 +23,7 @@ def getWorkflowStatus(man: JobManager, workflow_meta: dict):
         descr = descriptions[i]
         jid = job_ids[i]
         with man as m:
-            status = m.jobStatus(jid)
+            status = m.workflowStatus(jid)
             _, head_action_api_status = m.headActionStatus(jid, return_api_status=True)
         if status == ActionStatus.COMPLETED:
             complete.add(jid)
@@ -44,7 +44,7 @@ def getWorkflowStatus(man: JobManager, workflow_meta: dict):
 
     return workflow_status, statuses
 
-def waitForWorkflowCompletion(man: JobManager, workflow_meta: dict, sleep_time=5):
+def waitForWorkflowCompletion(man: WorkflowManager, workflow_meta: dict, sleep_time=5):
     """Poll man every sleep_time seconds until workflow_meta succeeds or stops.
 
     Return COMPLETED, FAILED or CANCELED, including the postprocessing outcome.

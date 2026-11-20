@@ -114,8 +114,8 @@ class PostprocessSpectrum(APIActionStageBase):
         weighted = sum(results[name]["broadened_spectrum"] * weight for name, weight in self.site_weights)
         return np.column_stack((grid, weighted))
 
-    def execute(self, job_id: int) -> None:
-        """Process workflow database ID job_id and atomically save its spectrum.
+    def execute(self, workflow_id: int) -> None:
+        """Process workflow database ID workflow_id and atomically save its spectrum.
 
         Inputs are instance fields, not the originating process's globals.
         Completion is checkpointed by the API action manager after this returns.
@@ -134,7 +134,7 @@ class PostprocessSpectrum(APIActionStageBase):
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
-        wfapiLog(f"Saved XANES spectrum for postprocessing job {job_id} to {output}")
+        wfapiLog(f"Saved XANES spectrum for postprocessing workflow {workflow_id} to {output}")
 
 
 def postProcessWorkflow(workflow_meta: dict) -> np.ndarray:

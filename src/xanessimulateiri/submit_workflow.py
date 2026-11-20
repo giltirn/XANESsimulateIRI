@@ -1,7 +1,7 @@
 
 from amscjobmanager.compute_actions import ExecuteJobComputeAction
 from amscjobmanager.api_general import remoteMkdir
-from amscjobmanager.manager import JobManager
+from amscjobmanager.manager import WorkflowManager
 from amscjobmanager.globals import addSandboxDirs
 from amscjobmanager.api_actions import APIAction
 from time import time_ns
@@ -19,7 +19,7 @@ def submitWorkflow(username, machine, account, queue, job_time,
                    structure_path, structure_name, absorbing_atom,
                    vasp_pseudopotentials_path,
                    base_dir_local, base_dir_remote,
-                   man: JobManager,
+                   man: WorkflowManager,
                    **kwargs
                    )->dict:
     """Submit parallel calculations and a dependent, durable postprocessing job.
@@ -62,7 +62,7 @@ def submitWorkflow(username, machine, account, queue, job_time,
         "corehole_sim_local_dirs": corehole_sim_local_dirs,
         "corehole_sim_remote_dirs": corehole_sim_remote_dirs,
         "material_root_dir": material_root_dir,
-        "job_ids": [],
+        "job_ids": [], #technically these are workflow IDs but here our workflows are 1-action each
         "job_descr": ["SCF"] + [pathlib.Path(p).name for p in corehole_sim_local_dirs],
         "absorbing_atom": absorbing_atom,
         "spectrum_path": f"{outdir_local}/spectrum.npy",
@@ -96,7 +96,7 @@ tar -xvzf neutral_sim.tar.gz
     job_ids = workflow_meta["job_ids"]
     producer_keys = [f"{overall_workflow_name}/SCF"]
     with man as m:        
-        j = m.enqueueJob(
+        j = m.enqueueWorkflow(
             ExecuteJobComputeAction(machine=machine, account=account, queue=queue, time=str(job_time), nodes=nodes,
                                     executable=executable, arguments=[], rundir=neutral_sim_remote_dir, ranks_per_node=ranks_per_node, gpus_per_rank=gpus_per_rank, 
                                     pre_launch=prelaunch, post_launch=neutralSimScriptGenerateOutputs(),
@@ -127,7 +127,7 @@ tar -xvzf corehole_sim_{name}.tar.gz
 
         producer_keys.append(f"{overall_workflow_name}/corehole/{name}")
         with man as m:
-            j = m.enqueueJob(
+            j = m.enqueueWorkflow(
                 ExecuteJobComputeAction(machine=machine, account=account, queue=queue, time=str(job_time), nodes=nodes,
                                         executable=executable, arguments=[], rundir=remote_dir, ranks_per_node=ranks_per_node, gpus_per_rank=gpus_per_rank, 
                                         pre_launch=prelaunch, post_launch=coreholeSimScriptGenerateOutput(),
@@ -142,7 +142,7 @@ tar -xvzf corehole_sim_{name}.tar.gz
             depends_on.append("AND")
         depends_on.append(key)
     with man as m:
-        workflow_meta["postprocess_job_id"] = m.enqueueJob(
+        workflow_meta["postprocess_job_id"] = m.enqueueWorkflow(
             APIAction([postprocess], depends_on=depends_on,
                       producer_key=f"{overall_workflow_name}/spectrum")
         )

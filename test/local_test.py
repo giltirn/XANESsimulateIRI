@@ -3,7 +3,7 @@ from xanessimulateiri.query_workflow import waitForWorkflowCompletion, ActionSta
 import numpy as np
 from amscjobmanager.manager_config import readManagerConfigFile, setupManager
 from amscjobmanager.local_api import setStatusManagerDatabasePath
-from amscjobmanager.manager import JobManager
+from amscjobmanager.manager import WorkflowManager
 import sys
 
 if len(sys.argv) == 1:
@@ -16,7 +16,7 @@ setStatusManagerDatabasePath(None) #disable the local job database for this test
 
 username = "ckelly"
 job_db = f"./{username}_jobs.sql"
-man = JobManager(poll_freq=2, filename=job_db)
+man = WorkflowManager(poll_freq=2, filename=job_db)
 
 man.start()
 workflow_meta = submitWorkflow(username="ckelly", machine="local", account="", queue="", job_time=600, nodes=1, ranks_per_node=1, gpus_per_rank=0, 

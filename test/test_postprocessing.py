@@ -17,7 +17,8 @@ from lightshow.postprocess.broaden import SiteSpectrum
 
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.api_actions import APIAction
-from amscjobmanager.job_data import JobData
+from amscjobmanager.workflow_data import WorkflowData
+from amscjobmanager.manager import WorkflowManager
 from xanessimulateiri.postprocess_workflow import PostprocessSpectrum, postProcessWorkflow
 from xanessimulateiri.query_workflow import getWorkflowStatus, waitForWorkflowCompletion
 from xanessimulateiri.submit_workflow import submitWorkflow
@@ -96,12 +97,12 @@ class PostprocessingTests(unittest.TestCase):
         np.save(operation.output_path, previous)
         (Path(operation.neutral_sim_remote_dir) / 'xanes_results.tar.gz').write_bytes(b'broken archive')
         database = self.root / 'failure.sqlite'
-        jobs = JobData(database)
+        jobs = WorkflowData(database)
         try:
-            job_id = jobs.enqueueJob(APIAction([operation]))
+            job_id = jobs.enqueueWorkflow(APIAction([operation]))
             jobs.startWorkflows([job_id])
             deadline = time.monotonic() + 5
-            while jobs.jobStatus(job_id) != ActionStatus.FAILED:
+            while jobs.workflowStatus(job_id) != ActionStatus.FAILED:
                 jobs.progressActiveState()
                 if time.monotonic() > deadline:
                     self.fail('failed extraction was not recorded')
@@ -115,21 +116,21 @@ class PostprocessingTests(unittest.TestCase):
         """Kill a worker after writing output but before checkpoint, then restart Python."""
         operation = PostprocessSpectrum.fromWorkflowMetadata(self.meta)
         database = self.root / 'jobs.sqlite'
-        jobs = JobData(database)
-        job_id = jobs.enqueueJob(APIAction([operation]))
+        jobs = WorkflowData(database)
+        job_id = jobs.enqueueWorkflow(APIAction([operation]))
         jobs.stopWorkers()
         jobs.conn.close()
         # This process dies inside the real worker, leaving only SQLite and files.
         crash_script = '''
 import os, sys, time
 from amscjobmanager.api_action_manager import APIActions
-from amscjobmanager.job_data import JobData
+from amscjobmanager.workflow_data import WorkflowData
 
 def crash(self, point):
     if point == 'api_operation_0_completed':
         os._exit(73)
 APIActions._maybeSimulateCrash = crash
-jobs = JobData(sys.argv[1])
+jobs = WorkflowData(sys.argv[1])
 jobs.startWorkflows([int(sys.argv[2])])
 time.sleep(20)
 raise RuntimeError('worker did not reach crash point')
@@ -143,11 +144,11 @@ raise RuntimeError('worker did not reach crash point')
         recovery_script = '''
 import sys, time
 from amscjobmanager.action_manager import ActionStatus
-from amscjobmanager.job_data import JobData
-jobs = JobData(sys.argv[1])
+from amscjobmanager.workflow_data import WorkflowData
+jobs = WorkflowData(sys.argv[1])
 try:
     deadline = time.monotonic() + 15
-    while jobs.jobStatus(int(sys.argv[2])) != ActionStatus.COMPLETED:
+    while jobs.workflowStatus(int(sys.argv[2])) != ActionStatus.COMPLETED:
         jobs.progressActiveState()
         if time.monotonic() > deadline:
             raise RuntimeError('recovery did not complete')
@@ -163,9 +164,10 @@ finally:
 
     def test_submission_joins_distinct_campaign_keys(self):
         """Queue the persisted snapshot after every compute producer is registered."""
-        manager = MagicMock()
-        jobs = manager.__enter__.return_value
-        jobs.enqueueJob.side_effect = [1, 2, 3, 4, 5, 6, 7, 8]
+        manager = MagicMock(spec_set=WorkflowManager)
+        jobs = MagicMock(spec_set=WorkflowData)
+        manager.__enter__.return_value = jobs
+        jobs.enqueueWorkflow.side_effect = [1, 2, 3, 4, 5, 6, 7, 8]
         neutral = self.meta['neutral_sim_local_dir']
         coreholes = self.meta['corehole_sim_local_dirs']
         with patch('xanessimulateiri.submit_workflow.generateVASPinputs',
@@ -182,7 +184,7 @@ finally:
                              man=manager, do_local_test=True, local_test_input_dir=str(self.root / 'fixtures'))
             first = submitWorkflow(**arguments)
             second = submitWorkflow(**arguments)
-        calls = [call.args[0] for call in jobs.enqueueJob.call_args_list]
+        calls = [call.args[0] for call in jobs.enqueueWorkflow.call_args_list]
         keys = [action.producer_key for action in calls[:3]]
         self.assertEqual(len(set(keys)), 3)
         self.assertEqual(calls[3].depends_on, [keys[0], 'AND', keys[1], 'AND', keys[2]])
@@ -194,8 +196,9 @@ finally:
 
     def test_status_includes_postprocessing_and_terminal_failures(self):
         """Wait for postprocessing, but report failed/canceled producers promptly."""
-        manager = MagicMock()
-        jobs = manager.__enter__.return_value
+        manager = MagicMock(spec_set=WorkflowManager)
+        jobs = MagicMock(spec_set=WorkflowData)
+        manager.__enter__.return_value = jobs
         jobs.headActionStatus.return_value = (ActionStatus.PENDING, None)
         meta = {'job_ids': [1], 'job_descr': ['SCF'], 'postprocess_job_id': 2}
         for states, expected in [
@@ -206,12 +209,28 @@ finally:
             ([ActionStatus.CANCELED, ActionStatus.PENDING], ActionStatus.CANCELED),
         ]:
             with self.subTest(states=states):
-                jobs.jobStatus.side_effect = states
+                jobs.workflowStatus.side_effect = states
                 status, details = getWorkflowStatus(manager, meta)
                 self.assertEqual(status, expected)
                 self.assertIn('postprocess', details)
-        jobs.jobStatus.side_effect = [ActionStatus.CANCELED, ActionStatus.PENDING]
+        jobs.workflowStatus.side_effect = [ActionStatus.CANCELED, ActionStatus.PENDING]
         self.assertEqual(waitForWorkflowCompletion(manager, meta, sleep_time=0), ActionStatus.CANCELED)
+
+    def test_wait_exits_when_postprocessing_finishes(self):
+        """Poll the renamed status method until pending postprocessing completes."""
+        manager = MagicMock(spec_set=WorkflowManager)
+        workflows = MagicMock(spec_set=WorkflowData)
+        manager.__enter__.return_value = workflows
+        workflows.headActionStatus.return_value = (ActionStatus.PENDING, None)
+        workflows.workflowStatus.side_effect = [
+            ActionStatus.COMPLETED, ActionStatus.PENDING,
+            ActionStatus.COMPLETED, ActionStatus.COMPLETED,
+        ]
+        meta = {'job_ids': [1], 'job_descr': ['SCF'], 'postprocess_job_id': 2}
+        with patch('xanessimulateiri.query_workflow.time.sleep') as sleep:
+            self.assertEqual(waitForWorkflowCompletion(manager, meta), ActionStatus.COMPLETED)
+        sleep.assert_called_once_with(5)
+        self.assertEqual(workflows.workflowStatus.call_count, 4)
 
 
 if __name__ == '__main__':

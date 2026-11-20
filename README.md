@@ -6,9 +6,10 @@ queues an in-process `PostprocessSpectrum` operation inside an AmSCjobManager
 key. Postprocessing waits for all calculations, including their result-generating
 post-launch scripts, to finish successfully.
 
-Use the manager implementation in `../AmSCjobManager_frozen/AmSCjobManager`
-(branch `generalize_api_actions`), which supports application-defined Python
-operations derived from `APIActionStageBase`.
+Use a current AmSCjobManager checkout supporting `WorkflowManager`,
+`WorkflowData`, and application-defined Python operations derived from
+`APIActionStageBase`. The test command below uses
+`../AmSCjobManager_frozen/AmSCjobManager`.
 
 ```python
 import numpy as np
