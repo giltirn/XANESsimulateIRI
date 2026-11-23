@@ -22,6 +22,12 @@ def parseMultiplicities(filename):
         return json.load(file)
 
 def getAbsorbingAtomsWeights(directory, absorbing_atom):
+    """Return (site basename, weight) pairs for generated absorbing-atom inputs.
+
+    directory is the material root containing multiplicity.json and VASP/;
+    absorbing_atom is an element symbol. Normalize over matching VASP site
+    directories only: multiplicities for sites without inputs do not contribute.
+    """
     mult = parseMultiplicities(directory + "/multiplicity.json")
     sites = getAbsorbingAtomsSites(directory + "/VASP", absorbing_atom)
     msum = 0.0
@@ -38,20 +44,49 @@ def getAbsorbingAtomsWeights(directory, absorbing_atom):
         out[i] = ( pathlib.Path(out[i][0]).name, out[i][1]/msum )
     return out   
 
-def generateVASPinputs(structure_path, name, base_outdir, pseudopotentials_path, absorbing_atom="Ti"):
+def getStructureFromFile(structure_path, name=None) -> Database:
+    """Return a single-material Database from a pymatgen-readable file.
+
+    structure_path is a local structure filename. name is its database key and
+    output directory name; None uses the filename stem. Store the primitive
+    structure and source path metadata without generating any VASP inputs.
     """
-    base_outdir: Base output dir for local VASP inputs and results. Files will be placed in {base_outdir}/{name}/
+    if name is None:
+        name = pathlib.Path(structure_path).stem
+    structure = Structure.from_file(structure_path).get_primitive_structure()
+    return Database(
+        structures={name: structure}, metadata={name: {"origin": str(structure_path)}},
+        supercells={},
+    )
+
+
+def getStructureFromMaterialsProject(material_id, *, api_key=None) -> Database:
+    """Return a single-material Database downloaded for material_id (e.g. mp-72).
+
+    api_key is passed to Lightshow; None uses its environment-based credentials.
+    The material ID is the database key. No VASP inputs are generated.
     """
-    #Create the database
-    structure_data = {}
-    metadata = {}
-    
-    key = name
-    path = structure_path
-    s = Structure.from_file(path)
-    structure_data[key] = s.get_primitive_structure()
-    metadata[key] = {"origin": str(path)}
-    database = Database(structures=structure_data, metadata=metadata, supercells=dict())
+    return Database.from_materials_project(material_ids=[material_id], api_key=api_key)
+
+
+def generateVASPInputs(database: Database, base_outdir, pseudopotentials_path,
+                       absorbing_atom="Ti"):
+    """Write VASP inputs from a single-material Lightshow Database.
+
+    The sole database key supplies the material/output directory name.
+    base_outdir is the output root; pseudopotentials_path holds the VASP POTCAR
+    library; absorbing_atom selects the excited element (default Ti).
+    Return (neutral directory str, core-hole directory list[str], material root
+    str), beneath base_outdir/key, including multiplicity metadata. Reject empty
+    or multi-material databases before writing files.
+    """
+    if len(database.structures) != 1:
+        raise ValueError("VASP input generation requires a database containing exactly one material")
+    name = next(iter(database.structures))
+
+    # Lightshow includes the POTCAR directory in JSON writer metadata.
+    if pseudopotentials_path is not None:
+        pseudopotentials_path = os.fspath(pseudopotentials_path)
 
     vasp_params_corehole = VASPParameters(
         incar=VASP_INCAR_DEFAULT_COREHOLE_POTENTIAL, 

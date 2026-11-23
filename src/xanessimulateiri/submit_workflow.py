@@ -7,16 +7,27 @@ from amscjobmanager.api_actions import APIAction
 from time import time_ns
 import pathlib
 
-from .VASP_setup import generateVASPinputs
+from lightshow import Database
+
+from .VASP_setup import generateVASPInputs
 from .iri_utils import tarAndUpload
 from .postprocess_workflow import PostprocessSpectrum
 from .job_scripts import (neutralSimLocalTestPrelaunch, coreSimLocalTestPrelaunch,
                          neutralSimScriptGenerateOutputs, coreholeSimScriptGenerateOutput,
                          getMachineSetup)
 
+def batchCommand(vasp_config, ranks, gpus):
+    if vasp_config["batch_system"] == "slurm":
+        return f"""
+srun -n {ranks} -G {gpus} {vasp_config["extra_launcher_opts"]} {vasp_config["executable"]}
+"""     
+    else:
+        raise NotImplementedError("SLURM only supported")
+
+
 def submitWorkflow(username, machine, account, queue, job_time, 
                    nodes, ranks_per_node, gpus_per_rank,
-                   structure_path, structure_name, absorbing_atom,
+                   database: Database, absorbing_atom,
                    vasp_pseudopotentials_path,
                    base_dir_local, base_dir_remote,
                    man: WorkflowManager,
@@ -26,7 +37,8 @@ def submitWorkflow(username, machine, account, queue, job_time,
 
     Return metadata containing compute job_ids/job_descr, postprocess_job_id,
     and spectrum_path (an absolute manager-host NumPy output filename).
-    Existing calculation arguments retain their meanings; kwargs may select
+    database contains exactly one material; its key determines the local
+    material directory name. Existing calculation arguments retain their meanings; kwargs may select
     local test input. Keep manager configuration and result paths on restart.
     """
     if "do_local_test" in kwargs:
@@ -45,7 +57,7 @@ def submitWorkflow(username, machine, account, queue, job_time,
     outdir_local = f"{base_dir_local}/{overall_workflow_name}"
     remoteMkdir("local", outdir_local)
 
-    neutral_sim_local_dir, corehole_sim_local_dirs, material_root_dir = generateVASPinputs(structure_path=structure_path, name=structure_name, base_outdir=outdir_local, pseudopotentials_path=vasp_pseudopotentials_path, absorbing_atom=absorbing_atom)
+    neutral_sim_local_dir, corehole_sim_local_dirs, material_root_dir = generateVASPInputs(database=database, base_outdir=outdir_local, pseudopotentials_path=vasp_pseudopotentials_path, absorbing_atom=absorbing_atom)
 
     print("Neutral and corehole simulation output directories: ", neutral_sim_local_dir, corehole_sim_local_dirs)
 
@@ -81,6 +93,9 @@ def submitWorkflow(username, machine, account, queue, job_time,
 
     neutral_sim_tar = f"/tmp/neutral_sim.tar.gz"
     tarAndUpload(machine, neutral_sim_tar, neutral_sim_local_dir, neutral_sim_remote_dir)
+    
+    ranks=ranks_per_node*nodes
+    gpus=ranks*gpus_per_rank
 
     if "do_local_test" in kwargs:
         prelaunch = neutralSimLocalTestPrelaunch(kwargs["local_test_input_dir"] + "/SCF")
@@ -90,8 +105,9 @@ def submitWorkflow(username, machine, account, queue, job_time,
         prelaunch = f"""
 {vasp_config["prelaunch"]}
 tar -xvzf neutral_sim.tar.gz
+{batchCommand(vasp_config, ranks, gpus)}
         """
-        executable = vasp_config["executable"]
+        executable = "date"
 
     job_ids = workflow_meta["job_ids"]
     producer_keys = [f"{overall_workflow_name}/SCF"]
@@ -122,8 +138,11 @@ tar -xvzf neutral_sim.tar.gz
             prelaunch = f"""
 {vasp_config["prelaunch"]}
 tar -xvzf corehole_sim_{name}.tar.gz
-            """
-            executable = vasp_config["executable"]
+{batchCommand(vasp_config, ranks, gpus)}
+            """            
+            executable = "date"   #vasp_config["executable"]
+            
+
 
         producer_keys.append(f"{overall_workflow_name}/corehole/{name}")
         with man as m:

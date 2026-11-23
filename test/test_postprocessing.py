@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+from lightshow import Database
 from lightshow.postprocess.broaden import SiteSpectrum
 
 from amscjobmanager.action_manager import ActionStatus
@@ -170,20 +171,22 @@ finally:
         jobs.enqueueWorkflow.side_effect = [1, 2, 3, 4, 5, 6, 7, 8]
         neutral = self.meta['neutral_sim_local_dir']
         coreholes = self.meta['corehole_sim_local_dirs']
-        with patch('xanessimulateiri.submit_workflow.generateVASPinputs',
-                   return_value=(neutral, coreholes, self.meta['material_root_dir'])), \
+        with patch('xanessimulateiri.submit_workflow.generateVASPInputs',
+                   return_value=(neutral, coreholes, self.meta['material_root_dir'])) as generate_inputs, \
              patch('xanessimulateiri.submit_workflow.remoteMkdir'), \
              patch('xanessimulateiri.submit_workflow.tarAndUpload'), \
              patch('xanessimulateiri.submit_workflow.addSandboxDirs'), \
              patch('xanessimulateiri.postprocess_workflow.getAbsorbingAtomsWeights',
                    return_value=self.meta['site_weights']):
             arguments = dict(username='test', machine='local', account='', queue='', job_time=60,
-                             nodes=1, ranks_per_node=1, gpus_per_rank=0, structure_path='POSCAR',
-                             structure_name='Ti', absorbing_atom='Ti', vasp_pseudopotentials_path='unused',
+                             nodes=1, ranks_per_node=1, gpus_per_rank=0, database=Database(structures={}, metadata={}, supercells={}),
+                             absorbing_atom='Ti', vasp_pseudopotentials_path='unused',
                              base_dir_local=str(self.root / 'submit'), base_dir_remote=str(self.root / 'remote'),
                              man=manager, do_local_test=True, local_test_input_dir=str(self.root / 'fixtures'))
             first = submitWorkflow(**arguments)
             second = submitWorkflow(**arguments)
+        self.assertTrue(all(call.kwargs['database'] is arguments['database']
+                            for call in generate_inputs.call_args_list))
         calls = [call.args[0] for call in jobs.enqueueWorkflow.call_args_list]
         keys = [action.producer_key for action in calls[:3]]
         self.assertEqual(len(set(keys)), 3)

@@ -11,12 +11,49 @@ Use a current AmSCjobManager checkout supporting `WorkflowManager`,
 `APIActionStageBase`. The test command below uses
 `../AmSCjobManager_frozen/AmSCjobManager`.
 
+## Load a structure, then generate inputs
+
+Structure loading returns a Lightshow `Database` without writing VASP inputs:
+
+```python
+from xanessimulateiri.VASP_setup import (
+    getStructureFromFile,
+    getStructureFromMaterialsProject,
+    generateVASPInputs,
+)
+
+# Choose a local file or a Materials Project download.
+database = getStructureFromFile("/path/to/POSCAR", name="TiFoil")
+database = getStructureFromMaterialsProject("mp-72")
+
+# Generate inputs explicitly, or let submitWorkflow generate them.
+neutral, coreholes, material = generateVASPInputs(
+    database=database, base_outdir="/path/to/inputs",
+    pseudopotentials_path="/path/to/PBE", absorbing_atom="Ti",
+)
+```
+
+`getStructureFromFile` loads the primitive structure and uses the supplied name
+as the database key; omitting name uses the filename stem. The Materials Project
+helper fetches one material using
+`Database.from_materials_project(material_ids=[material_id])` and keeps its ID
+as the key. Supply `api_key=` explicitly or configure `MP_API_KEY` as supported
+by Lightshow.
+
+`generateVASPInputs` and `submitWorkflow` require exactly one material in the
+database. Its key determines the material directory name, so neither takes a
+separate structure name. Empty or multi-material databases are rejected during
+input generation. The return tuple contains the neutral directory, core-hole
+directories, and material root, including multiplicity metadata.
+
+## Submit and inspect a workflow
+
 ```python
 import numpy as np
 from amscjobmanager.action_manager import ActionStatus
 from xanessimulateiri.query_workflow import waitForWorkflowCompletion
 
-# workflow_meta = submitWorkflow(..., man=manager)
+# workflow_meta = submitWorkflow(..., database=database, man=manager)
 status = waitForWorkflowCompletion(manager, workflow_meta)
 if status != ActionStatus.COMPLETED:
     raise RuntimeError(f"XANES workflow ended with {status.name}")
@@ -65,3 +102,28 @@ PYTHONPATH="$PWD/AmSCjobManager_frozen/AmSCjobManager/src:$PWD/XANESsimulateIRI/
 These tests use local archives, verify the numerical calculation and dependency
 wiring, and kill/restart a manager process after output creation but before its
 operation checkpoint commits. No remote compute allocation is required.
+
+Run `test_vasp_setup.py` with the same command's `-p` option to generate real
+inputs from the local `Lightshow/notebooks/local_test_dir/mp-72/POSCAR` fixture.
+It requires the local VASP POTCAR library. The mp-72 Materials Project test
+replaces only the remote fetch with a database built from that fixture, so it
+needs no API credentials or network connection.
+
+The live mp-390 regression downloads its Database from Materials Project,
+generates Ti VASP inputs, and checks that two multiplicity entries with one
+generated Ti directory produce a single weight of 1. Set `MP_API_KEY` to enable
+it and `VASP_POTCAR_DIRECTORY` to select the POTCAR library (the workspace's
+Lightshow PBE library is the default):
+
+```bash
+PYTHONPATH="$PWD/AmSCjobManager_frozen/AmSCjobManager/src:$PWD/XANESsimulateIRI/src" \
+    python -m unittest discover -s XANESsimulateIRI/test -p test_vasp_setup.py -v
+```
+
+Without credentials the live test is skipped. A separate local regression always
+checks that multiplicity entries without generated Ti inputs do not affect the
+normalization.
+
+`test/local_test.py` downloads `mp-72` through the Materials Project helper before
+submission. It requires Materials Project credentials and still uses local
+POTCAR files and simulation-output fixtures for its local compute test.

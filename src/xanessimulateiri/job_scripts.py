@@ -32,7 +32,8 @@ def getTotalEnergy(VASP_output_dir):
         lines = f.readlines()    
 
         for line in lines:
-            if (m:= re.search(r'F=\s+[\d\.E\+\-]+\sE0=\s+([\d\.E\+\-]+)', line)):
+            m = re.search(r'F=\s+[\d\.E\+\-]+\sE0=\s+([\d\.E\+\-]+)', line)
+            if m:
                 print("Total energy", m.group(1))
                 return float(m.group(1))
 
@@ -161,8 +162,18 @@ module load vasp/6.6.1-gpu
 export OMP_NUM_THREADS=16
 export OMP_PLACES=threads
 export OMP_PROC_BIND=spread
+
+cat <<EOF > wrap.sh
+#!/bin/bash
+export CUDA_VISIBLE_DEVICES=\\$((3 - SLURM_LOCALID))
+echo "Rank \\${SLURM_PROCID}, local rank \\${SLURM_LOCALID} : visible devices \\${CUDA_VISIBLE_DEVICES}"
+exec "\\$@"
+EOF
+chmod u+x wrap.sh
 """,
-            "executable": "vasp_std"
+            "executable": "./wrap.sh vasp_std",
+            "batch_system" : "slurm",
+            "extra_launcher_opts" : "-c 32 --cpu-bind=cores --gpu-bind=none"
         }
 }
 
