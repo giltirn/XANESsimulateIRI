@@ -1,77 +1,113 @@
 def outputParseScripts():
-    """Functionality for postprocessing performed on remote machine"""
+    """Return standalone Python parsers for remote VASP output files.
+
+    Missing files raise FileNotFoundError; absent or malformed required data
+    raises ValueError naming the file and field. Spectrum rows are validated
+    before appending so damaged output cannot silently yield partial results.
+    """
 
     return r'''
 import json
+import math
 import re
 
+
+def _parseFloat(value, path, field):
+    """Return a finite float from value, identifying path/field on failure."""
+    try:
+        result = float(value)
+    except ValueError as exc:
+        raise ValueError(f"{path}: invalid {field}: {value!r}") from exc
+    if not math.isfinite(result):
+        raise ValueError(f"{path}: non-finite {field}: {value!r}")
+    return result
+
+
 def getEcore(VASP_output_dir):
-    with open(f"{VASP_output_dir}/POTCAR",'r') as f:
-        lines = f.readlines()
-        recording = True
-        for line in lines:
+    """Read the 1s core energy (eV); raise FileNotFoundError or ValueError."""
+    path = f"{VASP_output_dir}/POTCAR"
+    with open(path, 'r') as stream:
+        recording = False
+        for line in stream:
             if "Atomic configuration" in line:
                 recording = True
-            elif recording and "1  0  0.50" in line:
+            elif recording and re.match(r'^\s*1\s+0\s+0\.50(?:\s|$)', line):
                 parts = line.split()
-                print("Ecore",parts[3])
-                return float(parts[3])
+                if len(parts) < 4:
+                    raise ValueError(f"{path}: missing core energy in 1s atomic configuration row")
+                value = _parseFloat(parts[3], path, "core energy")
+                print("Ecore", value)
+                return value
+    raise ValueError(f"{path}: no 1s core energy found in Atomic configuration")
+
 
 def getEcbm(VASP_output_dir):
-    with open(f"{VASP_output_dir}/OUTCAR",'r') as f:
-        lines = f.readlines()
-        
-        for line in lines:
+    """Read Fermi energy (eV); raise FileNotFoundError or ValueError."""
+    path = f"{VASP_output_dir}/OUTCAR"
+    with open(path, 'r') as stream:
+        for line in stream:
             if "Fermi energy" in line:
-                parts = line.split()
-                print("Fermi energy",parts[2])
-                return float(parts[2])
+                match = re.search(r'Fermi energy:\s*(\S+)', line)
+                if match is None:
+                    raise ValueError(f"{path}: missing Fermi energy value")
+                value = _parseFloat(match.group(1), path, "Fermi energy")
+                print("Fermi energy", value)
+                return value
+    raise ValueError(f"{path}: no Fermi energy found")
+
 
 def getTotalEnergy(VASP_output_dir):
-    with open(f"{VASP_output_dir}/OSZICAR",'r') as f:
-        lines = f.readlines()    
+    """Read the first ionic E0 energy (eV); raise FileNotFoundError or ValueError."""
+    path = f"{VASP_output_dir}/OSZICAR"
+    with open(path, 'r') as stream:
+        for line in stream:
+            if "E0=" in line:
+                match = re.search(r'F=\s*\S+\s+E0=\s*(\S+)', line)
+                if match is None:
+                    raise ValueError(f"{path}: missing total energy in F=/E0= summary")
+                value = _parseFloat(match.group(1), path, "total energy E0")
+                print("Total energy", value)
+                return value
+    raise ValueError(f"{path}: no total energy F=/E0= summary found")
 
-        for line in lines:
-            m = re.search(r'F=\s+[\d\.E\+\-]+\sE0=\s+([\d\.E\+\-]+)', line)
-            if m:
-                print("Total energy", m.group(1))
-                return float(m.group(1))
 
 def getXASraw(VASP_corehole_output_dir):
-   with open(f"{VASP_corehole_output_dir}/OUTCAR",'r') as f:
-        lines = f.readlines()
+    """Return energy (eV)/mean imaginary tensor lists, or raise on missing/bad data.
 
-        energy_eV = []
-        imag_dielectric = []
-        recording = False
-
-        for line in lines:
-            #print(line)
-            if 'frequency dependent IMAGINARY DIELECTRIC FUNCTION' in line:
-                recording = True
+    Read the first imaginary dielectric table, skipping its column header and
+    separator. Malformed rows raise ValueError instead of yielding partial or
+    unequal-length lists. Missing OUTCAR raises FileNotFoundError.
+    """
+    path = f"{VASP_corehole_output_dir}/OUTCAR"
+    energy_eV = []
+    imag_dielectric = []
+    recording = False
+    with open(path, 'r') as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not recording:
+                if 'frequency dependent IMAGINARY DIELECTRIC FUNCTION' in line:
+                    recording = True
                 continue
-            if recording:
-                if not line.strip():
+            text = line.strip()
+            if not text:
+                if energy_eV:
                     break
-                
-                parts = line.split()
-                
-                if len(parts) >= 7:
-                    try:
-                        # Column 1: Energy (eV)
-                        E = float(parts[0])                        
-                        energy_eV.append(E)
-                        
-                        # Column 2-7: xx, yy, zz, xy, yz, zx
-                        xx, yy, zz = float(parts[1]), float(parts[2]), float(parts[3]) 
-                        
-                        # Average or specific tensor component
-                        avg_imag = (xx + yy + zz)/3.0 
-                        imag_dielectric.append(avg_imag)
-
-                    except ValueError:
-                        continue
-        return energy_eV, imag_dielectric
+                continue
+            if not energy_eV and (text.startswith('E(ev)') or set(text) == {'-'}):
+                continue
+            parts = text.split()
+            if len(parts) < 7:
+                raise ValueError(f"{path}:{line_number}: incomplete imaginary dielectric row")
+            values = [_parseFloat(part, path, f"imaginary dielectric row {line_number}")
+                      for part in parts[:7]]
+            # Append only after the entire row has been validated.
+            energy_eV.append(values[0])
+            imag_dielectric.append((values[1] + values[2] + values[3]) / 3.0)
+    if not recording:
+        raise ValueError(f"{path}: no imaginary dielectric function table found")
+    if not energy_eV:
+        raise ValueError(f"{path}: imaginary dielectric function table contains no data")
+    return energy_eV, imag_dielectric
 
 '''
 
@@ -80,7 +116,7 @@ def getXASraw(VASP_corehole_output_dir):
 def neutralSimScriptGenerateOutputs():
     """Postprocessing of the neutral VASP simulation outputs, performed on the remote machine as part of the batch job"""
 
-    return r'''python3 << 'EOF'
+    return r'''python3 << 'EOF' || exit $?
 ''' + outputParseScripts() + r'''
 out = {}
 out["total_energy"] = getTotalEnergy(".")
@@ -94,7 +130,7 @@ tar -cvzf xanes_results.tar.gz xanes_results.json
 def coreholeSimScriptGenerateOutput():
     """Postprocessing of the core-hole VASP simulation outputs, performed on the remote machine as part of the batch job"""
 
-    return r'''python3 << 'EOF'
+    return r'''python3 << 'EOF' || exit $?
 ''' + outputParseScripts() + r'''
 out = {}
 out["total_energy"] = getTotalEnergy(".")
@@ -182,4 +218,3 @@ def getMachineSetup(machine):
         return machine_setup[machine]
     except KeyError:
         raise NotImplementedError(f"No configuration for machine {machine}")
-    

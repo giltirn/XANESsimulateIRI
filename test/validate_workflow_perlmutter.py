@@ -41,3 +41,4 @@ if status != ActionStatus.COMPLETED:
 
 # Completion includes automatic postprocessing; load the persisted result.
 spectrum = np.load(workflow_meta["spectrum_path"])
+

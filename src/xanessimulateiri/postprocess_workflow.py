@@ -11,14 +11,13 @@ import numpy as np
 from pydantic import ConfigDict, Field, StrictStr
 from pydantic.dataclasses import dataclass
 
-from amscjobmanager.api_actions import APIActionStageBase
+from amscjobmanager.api_actions import APIActionStageBase, registerAPIOperation
 from amscjobmanager.logging import wfapiLog
 
 from .iri_utils import downloadAndUntar
 from .VASP_setup import getAbsorbingAtomsWeights
 
-
-@dataclass(config=ConfigDict(extra="forbid"))
+@registerAPIOperation
 class PostprocessSpectrum(APIActionStageBase):
     """Download and combine spectra using only persisted operation inputs.
 

@@ -103,6 +103,13 @@ These tests use local archives, verify the numerical calculation and dependency
 wiring, and kill/restart a manager process after output creation but before its
 operation checkpoint commits. No remote compute allocation is required.
 
+Run `test_output_parsers.py` with the same command's `-p` option to test the
+generated remote Python parsers. Checked-in excerpts from mp-72/000_Ti cover
+valid energies and spectra, missing files, and malformed or absent fields.
+Parsers raise `FileNotFoundError` for missing files and `ValueError` for invalid
+required data. The post-launch scripts stop on Python errors before packaging
+results, so stale JSON cannot hide a parsing failure.
+
 Run `test_vasp_setup.py` with the same command's `-p` option to generate real
 inputs from the local `Lightshow/notebooks/local_test_dir/mp-72/POSCAR` fixture.
 It requires the local VASP POTCAR library. The mp-72 Materials Project test
