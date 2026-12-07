@@ -21,6 +21,7 @@ from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.api_actions import APIAction
 from amscjobmanager.workflow_data import WorkflowData
 from amscjobmanager.manager import WorkflowManager
+from xanessimulateiri.VASP_setup import getAbsorbingAtomsSites, parseMultiplicities
 from xanessimulateiri.postprocess_workflow import (
     DEFAULT_DELTA_REF_BY_ABSORBING_ATOM,
     PostprocessSpectrum,
@@ -30,28 +31,50 @@ from xanessimulateiri.query_workflow import getWorkflowStatus, waitForWorkflowCo
 from xanessimulateiri.submit_workflow import submitWorkflow
 
 
-class AnatasePostprocessingTests(unittest.TestCase):
+class ReferencePostprocessingTests(unittest.TestCase):
+    fixtures = Path(__file__).resolve().parent / 'fixtures'
+
     def test_anatase_postprocessing_matches_reference(self):
-        fixture = Path(__file__).resolve().parent / 'fixtures' / 'mp-390'
+        self.assertSpectrumMatchesReference(
+            self.fixtures / 'mp-390', 'anatase_VASP.npy', ['000_Ti'],
+            site_weights=[('000_Ti', 1.0)],
+        )
+
+    def test_ti_foil_postprocessing_matches_reference(self):
+        fixture = self.fixtures / 'mp-72'
+        sites = sorted(getAbsorbingAtomsSites(str(fixture / 'VASP'), 'Ti'))
+        multiplicities = parseMultiplicities(fixture / 'multiplicity.json')
+        # The reference stores the multiplicity-weighted sum. Divide by the total
+        # for the simulated sites (currently 1 + 2 = 3) to get the weighted average.
+        reference_divisor = sum(float(multiplicities[str(index)]) for index, _ in sites)
+        self.assertSpectrumMatchesReference(
+            fixture, 'tifoil_VASP.npy', [Path(path).name for _, path in sites],
+            reference_divisor=reference_divisor,
+        )
+
+    def assertSpectrumMatchesReference(self, fixture, reference_name, corehole_sites,
+                                       *, site_weights=None, reference_divisor=1):
+        material_id = fixture.name
         remote = fixture / 'VASP'
-        reference = np.load(fixture / 'anatase_VASP.npy', allow_pickle=False)
+        reference = np.load(fixture / reference_name, allow_pickle=False)
         with tempfile.TemporaryDirectory() as directory:
             local = Path(directory)
             metadata = {
                 'machine': 'local',
                 'neutral_sim_local_dir': str(local / 'SCF'),
                 'neutral_sim_remote_dir': str(remote / 'SCF'),
-                'corehole_sim_local_dirs': [str(local / '000_Ti')],
-                'corehole_sim_remote_dirs': [str(remote / '000_Ti')],
+                'corehole_sim_local_dirs': [str(local / site) for site in corehole_sites],
+                'corehole_sim_remote_dirs': [str(remote / site) for site in corehole_sites],
                 'material_root_dir': str(fixture),
                 'absorbing_atom': 'Ti',
-                'site_weights': [('000_Ti', 1.0)],
                 'spectrum_path': str(local / 'spectrum.npy'),
             }
+            if site_weights is not None:
+                metadata['site_weights'] = site_weights
             operation = PostprocessSpectrum.fromWorkflowMetadata(metadata)
             operation.execute(workflow_id=1)
             actual = np.load(operation.output_path, allow_pickle=False)
-            for site in ('SCF', '000_Ti'):
+            for site in ('SCF', *corehole_sites):
                 archive = Path(site) / 'xanes_results.tar.gz'
                 self.assertEqual((local / archive).read_bytes(), (remote / archive).read_bytes())
                 self.assertTrue((local / site / 'xanes_results.json').is_file())
@@ -61,11 +84,12 @@ class AnatasePostprocessingTests(unittest.TestCase):
         self.assertLess(start, stop, 'The spectra must overlap in energy')
         energy = np.linspace(start, stop, 2000)
         actual_intensity = CubicSpline(actual[:, 0], actual[:, 1], extrapolate=False)(energy)
-        reference_intensity = CubicSpline(reference[:, 0], reference[:, 1], extrapolate=False)(energy)
+        reference_intensity = CubicSpline(
+            reference[:, 0], reference[:, 1] / reference_divisor, extrapolate=False
+        )(energy)
         mse = np.mean((actual_intensity - reference_intensity) ** 2)
-        print(f'Anatase postprocessing MSE over {start:.3f}–{stop:.3f} eV = {mse:.6e}')
-        # The current fixtures give an MSE of about 7.88e-26 after interpolation.
-        self.assertLess(mse, 1e-24, 'Anatase spectrum differs from anatase_VASP.npy')
+        print(f'{material_id} postprocessing MSE over {start:.3f}–{stop:.3f} eV = {mse:.6e}')
+        self.assertLess(mse, 1e-24, f'{material_id} spectrum differs from {reference_name}')
 
 
 class PostprocessingTests(unittest.TestCase):
