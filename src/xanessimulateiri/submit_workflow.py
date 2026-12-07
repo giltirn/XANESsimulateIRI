@@ -38,8 +38,9 @@ def submitWorkflow(username, machine, account, queue, job_time,
     Return metadata containing compute job_ids/job_descr, postprocess_job_id,
     and spectrum_path (an absolute manager-host NumPy output filename).
     database contains exactly one material; its key determines the local
-    material directory name. Existing calculation arguments retain their meanings; kwargs may select
-    local test input. Keep manager configuration and result paths on restart.
+    material directory name. kwargs may select local test input or override
+    delta_ref, E_onset, and E_range. Keep manager configuration and result paths
+    on restart.
     """
     if "do_local_test" in kwargs:
         assert "local_test_input_dir" in kwargs
@@ -79,9 +80,13 @@ def submitWorkflow(username, machine, account, queue, job_time,
         "absorbing_atom": absorbing_atom,
         "spectrum_path": f"{outdir_local}/spectrum.npy",
     }
+    for field in ("delta_ref", "E_onset", "E_range"):
+        if field in kwargs:
+            workflow_meta[field] = kwargs[field]
     postprocess = PostprocessSpectrum.fromWorkflowMetadata(workflow_meta)
     workflow_meta.update(site_weights=postprocess.site_weights, delta_ref=postprocess.delta_ref,
-                         gamma=postprocess.gamma, grid_points=postprocess.grid_points)
+                         gamma=postprocess.gamma, grid_points=postprocess.grid_points,
+                         E_onset=postprocess.E_onset, E_range=postprocess.E_range)
 
     #Create a new unique directory to put the output into
     outdir_remote = f"{base_dir_remote}/{overall_workflow_name}"

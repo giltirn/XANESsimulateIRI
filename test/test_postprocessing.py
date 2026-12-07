@@ -15,14 +15,57 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 from lightshow import Database
 from lightshow.postprocess.broaden import SiteSpectrum
+from scipy.interpolate import CubicSpline
 
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.api_actions import APIAction
 from amscjobmanager.workflow_data import WorkflowData
 from amscjobmanager.manager import WorkflowManager
-from xanessimulateiri.postprocess_workflow import PostprocessSpectrum, postProcessWorkflow
+from xanessimulateiri.postprocess_workflow import (
+    DEFAULT_DELTA_REF_BY_ABSORBING_ATOM,
+    PostprocessSpectrum,
+    postProcessWorkflow,
+)
 from xanessimulateiri.query_workflow import getWorkflowStatus, waitForWorkflowCompletion
 from xanessimulateiri.submit_workflow import submitWorkflow
+
+
+class AnatasePostprocessingTests(unittest.TestCase):
+    def test_anatase_postprocessing_matches_reference(self):
+        fixture = Path(__file__).resolve().parent / 'fixtures' / 'mp-390'
+        remote = fixture / 'VASP'
+        reference = np.load(fixture / 'anatase_VASP.npy', allow_pickle=False)
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory)
+            metadata = {
+                'machine': 'local',
+                'neutral_sim_local_dir': str(local / 'SCF'),
+                'neutral_sim_remote_dir': str(remote / 'SCF'),
+                'corehole_sim_local_dirs': [str(local / '000_Ti')],
+                'corehole_sim_remote_dirs': [str(remote / '000_Ti')],
+                'material_root_dir': str(fixture),
+                'absorbing_atom': 'Ti',
+                'site_weights': [('000_Ti', 1.0)],
+                'spectrum_path': str(local / 'spectrum.npy'),
+            }
+            operation = PostprocessSpectrum.fromWorkflowMetadata(metadata)
+            operation.execute(workflow_id=1)
+            actual = np.load(operation.output_path, allow_pickle=False)
+            for site in ('SCF', '000_Ti'):
+                archive = Path(site) / 'xanes_results.tar.gz'
+                self.assertEqual((local / archive).read_bytes(), (remote / archive).read_bytes())
+                self.assertTrue((local / site / 'xanes_results.json').is_file())
+
+        start = max(actual[0, 0], reference[0, 0])
+        stop = min(actual[-1, 0], reference[-1, 0])
+        self.assertLess(start, stop, 'The spectra must overlap in energy')
+        energy = np.linspace(start, stop, 2000)
+        actual_intensity = CubicSpline(actual[:, 0], actual[:, 1], extrapolate=False)(energy)
+        reference_intensity = CubicSpline(reference[:, 0], reference[:, 1], extrapolate=False)(energy)
+        mse = np.mean((actual_intensity - reference_intensity) ** 2)
+        print(f'Anatase postprocessing MSE over {start:.3f}–{stop:.3f} eV = {mse:.6e}')
+        # The current fixtures give an MSE of about 7.88e-26 after interpolation.
+        self.assertLess(mse, 1e-24, 'Anatase spectrum differs from anatase_VASP.npy')
 
 
 class PostprocessingTests(unittest.TestCase):
@@ -56,12 +99,12 @@ class PostprocessingTests(unittest.TestCase):
             'spectrum_path': str(self.root / 'spectrum.npy'),
         }
 
-    def test_numerics_and_replay_match_original_algorithm(self):
-        """Preserve default alignment/grid/broadening/weighting and replace output."""
+    def test_numerics_and_replay_use_default_energy_window(self):
+        """Align, broaden and weight the spectra on the default Ti grid."""
         operation = PostprocessSpectrum.fromWorkflowMetadata(self.meta)
         # Both sites have the same alignment shift for these fixture energies.
         energies = np.array([0., 1., 2.]) - 1. + 5108.59 + 5.5
-        grid = np.linspace(energies[0], energies[-1], 1000)
+        grid = np.linspace(4964.504, 4999.504, 1000)
         expected = sum(
             SiteSpectrum(np.column_stack((energies, self.sites[name]['spectrum_values']))).broaden(
                 grid, method='Lorentzian', gamma=.89) * weight
@@ -74,19 +117,47 @@ class PostprocessingTests(unittest.TestCase):
         np.testing.assert_allclose(np.load(operation.output_path), postProcessWorkflow(self.meta))
         self.assertEqual(list(self.root.glob('tmp*.npy')), [])
 
+    def test_alignment_reference_uses_absorbing_atom_unless_overridden(self):
+        self.meta['absorbing_atom'] = 'Fe'
+        with self.assertRaisesRegex(ValueError, "No default delta_ref for 'Fe'"):
+            PostprocessSpectrum.fromWorkflowMetadata(self.meta)
+        with patch.dict(DEFAULT_DELTA_REF_BY_ABSORBING_ATOM, {'Fe': 100.}):
+            operation = PostprocessSpectrum.fromWorkflowMetadata(self.meta)
+            self.assertEqual(operation.delta_ref, 100.)
+        operation = PostprocessSpectrum.fromWorkflowMetadata(dict(self.meta, delta_ref=0.))
+        self.assertEqual(operation.delta_ref, 0.)
+
+    def test_onset_defaults_to_the_absorbing_atom(self):
+        metadata = dict(self.meta, absorbing_atom='Fe', delta_ref=0.)
+        operation = PostprocessSpectrum.fromWorkflowMetadata(metadata)
+        self.assertEqual(operation.E_onset, 7111.23)
+        self.assertEqual(operation.E_range, 35.)
+
+    def test_previously_queued_operation_keeps_its_original_grid(self):
+        operation = PostprocessSpectrum.fromWorkflowMetadata(self.meta)
+        del operation.E_onset
+        del operation.E_range
+        restored = pickle.loads(pickle.dumps(operation))
+        grid = restored.calculateSpectrum()[:, 0]
+        np.testing.assert_allclose(grid, np.linspace(5113.09, 5115.09, 1000))
+
     def test_inputs_are_snapshotted_and_invalid_sites_fail(self):
         """Capture setup weights/settings at construction, independent of setup files."""
         self.meta.pop('site_weights')
-        self.meta.update(delta_ref=20., gamma=1.2, grid_points=32)
+        self.meta.update(delta_ref=20., gamma=1.2, grid_points=32, E_onset=18., E_range=4.)
         with patch('xanessimulateiri.postprocess_workflow.getAbsorbingAtomsWeights',
                    return_value=[('000_Ti', .25), ('001_Ti', .75)]) as weights:
             operation = PostprocessSpectrum.fromWorkflowMetadata(self.meta)
         weights.assert_called_once_with(self.meta['material_root_dir'], 'Ti')
         self.meta['corehole_sim_remote_dirs'].clear()
         self.meta['gamma'] = 99.
+        self.meta['E_onset'] = 100.
+        self.meta['E_range'] = 50.
         restored = pickle.loads(pickle.dumps(operation))
         self.assertEqual(restored.gamma, 1.2)
-        self.assertEqual(restored.calculateSpectrum().shape, (32, 2))
+        spectrum = restored.calculateSpectrum()
+        self.assertEqual(spectrum.shape, (32, 2))
+        np.testing.assert_allclose(spectrum[:, 0], np.linspace(18., 22., 32))
         restored.site_weights = [('000_Ti', 1.)]
         with self.assertRaisesRegex(ValueError, 'weights'):
             restored.calculateSpectrum()
@@ -104,7 +175,7 @@ class PostprocessingTests(unittest.TestCase):
             jobs.startWorkflows([job_id])
             deadline = time.monotonic() + 5
             while jobs.workflowStatus(job_id) != ActionStatus.FAILED:
-                jobs.progressActiveState()
+                jobs.progress()
                 if time.monotonic() > deadline:
                     self.fail('failed extraction was not recorded')
                 time.sleep(.01)
@@ -124,6 +195,7 @@ class PostprocessingTests(unittest.TestCase):
         # This process dies inside the real worker, leaving only SQLite and files.
         crash_script = '''
 import os, sys, time
+from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.api_action_manager import APIActions
 from amscjobmanager.workflow_data import WorkflowData
 
@@ -132,9 +204,16 @@ def crash(self, point):
         os._exit(73)
 APIActions._maybeSimulateCrash = crash
 jobs = WorkflowData(sys.argv[1])
-jobs.startWorkflows([int(sys.argv[2])])
-time.sleep(20)
-raise RuntimeError('worker did not reach crash point')
+workflow_id = int(sys.argv[2])
+jobs.startWorkflows([workflow_id])
+deadline = time.monotonic() + 15
+while time.monotonic() < deadline:
+    jobs.progress()
+    status = jobs.workflowStatus(workflow_id)
+    if status in (ActionStatus.COMPLETED, ActionStatus.FAILED, ActionStatus.CANCELED):
+        break
+    time.sleep(.01)
+raise RuntimeError(f'worker did not reach crash point (status: {jobs.workflowStatus(workflow_id).name})')
 '''
         crashed = subprocess.run([sys.executable, '-c', crash_script, str(database), str(job_id)],
                                  capture_output=True, text=True, timeout=30)
@@ -150,7 +229,7 @@ jobs = WorkflowData(sys.argv[1])
 try:
     deadline = time.monotonic() + 15
     while jobs.workflowStatus(int(sys.argv[2])) != ActionStatus.COMPLETED:
-        jobs.progressActiveState()
+        jobs.progress()
         if time.monotonic() > deadline:
             raise RuntimeError('recovery did not complete')
         time.sleep(.01)
@@ -184,7 +263,7 @@ finally:
                              base_dir_local=str(self.root / 'submit'), base_dir_remote=str(self.root / 'remote'),
                              man=manager, do_local_test=True, local_test_input_dir=str(self.root / 'fixtures'))
             first = submitWorkflow(**arguments)
-            second = submitWorkflow(**arguments)
+            second = submitWorkflow(**arguments, delta_ref=20., E_onset=18., E_range=4.)
         self.assertTrue(all(call.kwargs['database'] is arguments['database']
                             for call in generate_inputs.call_args_list))
         calls = [call.args[0] for call in jobs.enqueueWorkflow.call_args_list]
@@ -192,6 +271,10 @@ finally:
         self.assertEqual(len(set(keys)), 3)
         self.assertEqual(calls[3].depends_on, [keys[0], 'AND', keys[1], 'AND', keys[2]])
         self.assertIsInstance(calls[3].operations[0], PostprocessSpectrum)
+        self.assertEqual((first['E_onset'], first['E_range']), (4964.504, 35.))
+        self.assertEqual((second['E_onset'], second['E_range']), (18., 4.))
+        operation = calls[7].operations[0]
+        self.assertEqual((operation.delta_ref, operation.E_onset, operation.E_range), (20., 18., 4.))
         self.assertEqual(first['postprocess_job_id'], 4)
         self.assertEqual(first['job_ids'], [1, 2, 3])
         self.assertTrue(set(keys).isdisjoint(action.producer_key for action in calls[4:7]))

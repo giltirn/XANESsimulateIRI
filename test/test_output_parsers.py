@@ -22,7 +22,7 @@ class OutputParserTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        fixture = Path(__file__).parent / 'fixtures' / 'vasp_000_Ti'
+        fixture = Path(__file__).parent / 'fixtures' / 'vasp_mp-72_000_Ti'
         for filename in ('POTCAR', 'OUTCAR', 'OSZICAR'):
             shutil.copyfile(fixture / filename, self.root / filename)
         self.parsers = {}

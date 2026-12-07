@@ -17,14 +17,45 @@ from amscjobmanager.logging import wfapiLog
 from .iri_utils import downloadAndUntar
 from .VASP_setup import getAbsorbingAtomsWeights
 
+
+DEFAULT_DELTA_REF_BY_ABSORBING_ATOM = {
+    "Ti": 5108.59 + 5.5,
+}
+
+DEFAULT_E_ONSET_BY_ABSORBING_ATOM = {
+    "Co": 7709.282,
+    "Cr": 5989.168,
+    "Cu": 8983.173,
+    "Fe": 7111.23,
+    "Mn": 6537.886,
+    "Ni": 8332.181,
+    "Ti": 4964.504,
+    "V": 5464.097,
+}
+DEFAULT_E_RANGE = 35.0
+
+
+def _absorberSetting(workflow_meta, field, defaults):
+    if field in workflow_meta:
+        return workflow_meta[field]
+    absorbing_atom = workflow_meta["absorbing_atom"]
+    try:
+        return defaults[absorbing_atom]
+    except KeyError as exc:
+        raise ValueError(
+            f"No default {field} for {absorbing_atom!r}. Set {field} in workflow metadata."
+        ) from exc
+
+
 @registerAPIOperation
 class PostprocessSpectrum(APIActionStageBase):
     """Download and combine spectra using only persisted operation inputs.
 
     Paths refer to the manager host or machine, and must survive a restart.
     site_weights maps core-hole directory basenames to normalized multiplicities.
-    delta_ref is the alignment reference in eV; gamma is the Lorentzian width
-    passed to SiteSpectrum in eV. grid_points is the common energy-grid size.
+    delta_ref is the alignment reference and gamma is the Lorentzian width.
+    The grid has grid_points samples from E_onset through E_onset + E_range.
+    All energies and widths are in eV.
     output_path receives an atomic NumPy file of shape (grid_points, 2), with
     energy (eV) and weighted intensity columns. Replays replace the same file.
     """
@@ -36,9 +67,11 @@ class PostprocessSpectrum(APIActionStageBase):
     corehole_sim_remote_dirs: list[StrictStr]
     site_weights: list[tuple[StrictStr, Annotated[float, Field(gt=0, allow_inf_nan=False)]]]
     output_path: StrictStr
-    delta_ref: Annotated[float, Field(allow_inf_nan=False)] = 5108.59 + 5.5
+    delta_ref: Annotated[float, Field(allow_inf_nan=False)]
     gamma: Annotated[float, Field(gt=0, allow_inf_nan=False)] = 0.89
     grid_points: Annotated[int, Field(strict=True, ge=2)] = 1000
+    E_onset: Annotated[float, Field(allow_inf_nan=False)] | None = None
+    E_range: Annotated[float, Field(gt=0, allow_inf_nan=False)] = DEFAULT_E_RANGE
 
     @classmethod
     def fromWorkflowMetadata(cls, workflow_meta: dict):
@@ -46,8 +79,15 @@ class PostprocessSpectrum(APIActionStageBase):
 
         workflow_meta is submission metadata. Missing weights are read once
         from material_root_dir/absorbing_atom; subsequent execution never reads
-        that setup state. Return a pickleable PostprocessSpectrum operation.
+        that setup state. Omitted delta_ref and E_onset values are looked up
+        by absorbing_atom.
+        Return a pickleable PostprocessSpectrum operation.
         """
+        delta_ref = _absorberSetting(workflow_meta, "delta_ref", DEFAULT_DELTA_REF_BY_ABSORBING_ATOM)
+        E_onset = _absorberSetting(workflow_meta, "E_onset", DEFAULT_E_ONSET_BY_ABSORBING_ATOM)
+        if E_onset is None:
+            raise ValueError("E_onset must be a finite energy in eV")
+
         weights = workflow_meta.get("site_weights")
         if weights is None:
             weights = getAbsorbingAtomsWeights(
@@ -63,9 +103,11 @@ class PostprocessSpectrum(APIActionStageBase):
             output_path=str(Path(workflow_meta.get(
                 "spectrum_path", str(Path(workflow_meta["material_root_dir"]) / "spectrum.npy")
             )).resolve()),
-            delta_ref=workflow_meta.get("delta_ref", 5108.59 + 5.5),
+            delta_ref=delta_ref,
             gamma=workflow_meta.get("gamma", 0.89),
             grid_points=workflow_meta.get("grid_points", 1000),
+            E_onset=E_onset,
+            E_range=workflow_meta.get("E_range", DEFAULT_E_RANGE),
         )
 
     def calculateSpectrum(self) -> np.ndarray:
@@ -100,11 +142,14 @@ class PostprocessSpectrum(APIActionStageBase):
             wfapiLog(f"Aligning {name} with shift {shift}")
             site["spectrum_energies"] = np.asarray(site["spectrum_energies"]) + shift
 
-        grid = np.linspace(
-            min(results[name]["spectrum_energies"][0] for name in names),
-            max(results[name]["spectrum_energies"][-1] for name in names),
-            self.grid_points,
-        )
+        start = getattr(self, "E_onset", None)
+        if start is None:
+            # Previously queued operations stored neither an onset nor an absorber.
+            start = min(results[name]["spectrum_energies"][0] for name in names)
+            stop = max(results[name]["spectrum_energies"][-1] for name in names)
+        else:
+            stop = start + self.E_range
+        grid = np.linspace(start, stop, self.grid_points)
         for name in names:
             wfapiLog(f"Lorentzian broadening {name} with width {self.gamma}")
             site = results[name]
